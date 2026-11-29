@@ -64,7 +64,7 @@ JWT (HS256 + TokenVersion)  ·  bcrypt  ·  singleflight (golang.org/x/sync)
 
 | Key | 类型 | Score 含义 | 用途 |
 |---|---|---|---|
-| `feed:hot:{uid}` | ZSet | 视频 `created_ts`（Unix 毫秒） | 关注流热区：发布即 fanout，留最新 200 条 |
+| `feed:hot:v2:{uid}` | ZSet | 视频 `created_ts`（Unix 毫秒） | 关注流热区：成员为 20 位视频 ID，同毫秒按 ID 倒序，留最新 200 条 |
 | `all_videos` | ZSet | 视频 `created_ts` | 发现页全站时间线（游标翻页） |
 | `hot_videos` | ZSet | 播放量 | 热榜：`ZIncrBy` 原子自增 |
 | `video:info:{id}` / `video:null:{id}` | String | — | 详情缓存 / 空值防穿透标记 |
@@ -234,7 +234,7 @@ go run .                            # 本机编译，连 127.0.0.1:3306/6379
 
 - **缓存**：详情二次命中直接返回（播放量经 ZScore 实时同步）；请求不存在的 id 返回 404 且不穿透 DB（空值标记生效）；
 - **发现页游标**：13 条数据 3 页翻完，不重不漏（`[27..22] → [21..6] → [5]`，`next_cursor=0` 到底）；
-- **热区回填**：`feed:hot:{uid}` 保留最新 200 条，倒序毫秒精确；
+- **热区回填**：`feed:hot:v2:{uid}` 保留最新 200 条，按发布时间和数字 ID 倒序；
 - **降级**：Redis 断连后服务照常可用（详情回源 MySQL、限流切本地令牌桶、关注流退化冷区直查）。
 
 ## 目录结构

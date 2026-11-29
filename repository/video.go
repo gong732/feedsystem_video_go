@@ -104,7 +104,7 @@ func RecentVideosByAuthor(ctx context.Context, uid uint, limit int) ([]models.Vi
 	err := database.DB.WithContext(ctx).
 		Select("id, created_ts").
 		Where("user_id = ? AND status = ?", uid, 1).
-		Order("created_ts DESC").Limit(limit).Find(&videos).Error
+		Order("created_ts DESC, id DESC").Limit(limit).Find(&videos).Error
 	return videos, err
 }
 

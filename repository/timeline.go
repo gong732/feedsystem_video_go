@@ -14,7 +14,9 @@ import (
 
 const (
 	allVideosKey      = "all_videos"
-	feedHotKeyPrefix  = "feed:hot:"
+	discoverLimit     = 10_000
+	feedHotKeyPrefix  = "feed:hot:v2:" // 旧热区使用变长 ID；新热区为空时由 MySQL 补齐。
+	feedHotLimit      = 200
 	hotWindowPrefix   = "hot:video:1m:"
 	hotMergePrefix    = "hot:video:merge:1m:"
 	viewKeyPrefix     = "video:views:"
@@ -27,6 +29,11 @@ func feedHotKey(uid uint) string {
 
 func viewKey(id uint) string {
 	return fmt.Sprintf("%s%d", viewKeyPrefix, id)
+}
+
+// 同毫秒时 Redis 按 member 字节序排序；固定宽度使其与 MySQL 的数字 ID 顺序一致。
+func timelineEntry(id uint, ts int64) redis.Z {
+	return redis.Z{Score: float64(ts), Member: fmt.Sprintf("%020d", id)}
 }
 
 // DiscoverPage 发现页时间线。
@@ -64,9 +71,11 @@ func DiscoverPage(ctx context.Context, cursorTs int64, cursorID uint, limit int)
 		}
 	}
 	sort.Slice(kept, func(i, j int) bool {
-		return kept[i].VideoID >
-			kept[j].VideoID
+		return kept[i].VideoID > kept[j].VideoID
 	})
+	if len(kept) >= limit {
+		return kept[:limit], nil
+	}
 	items = append(items, kept...)
 
 	// ② 严格更老（score < cursorTs）的条目，补足剩余
@@ -93,18 +102,19 @@ func RebuildDiscover(ctx context.Context) error {
 	if !RedisReady() {
 		return ErrCacheDisabled
 	}
-	videos, err := ListDiscoverDB(ctx, 0, 0, 1000)
+	videos, err := ListDiscoverDB(ctx, 0, 0, discoverLimit)
 	if err != nil {
 		return err
 	}
 
 	pipe := database.RDB.TxPipeline()
 	pipe.Del(ctx, allVideosKey)
-	for _, v := range videos {
-		pipe.ZAdd(ctx, allVideosKey, redis.Z{
-			Score:  float64(v.CreatedTs),
-			Member: strconv.FormatUint(uint64(v.ID), 10),
-		})
+	if len(videos) > 0 {
+		entries := make([]redis.Z, 0, len(videos))
+		for _, v := range videos {
+			entries = append(entries, timelineEntry(v.ID, v.CreatedTs))
+		}
+		pipe.ZAdd(ctx, allVideosKey, entries...)
 	}
 	_, err = pipe.Exec(ctx)
 	return NoteRedisError(err)
@@ -116,10 +126,8 @@ func PushDiscover(ctx context.Context, videoID uint, ts int64) error {
 		return ErrCacheDisabled
 	}
 	pipe := database.RDB.TxPipeline()
-	pipe.ZAdd(ctx, allVideosKey, redis.Z{
-		Score: float64(ts), Member: strconv.FormatUint(uint64(videoID), 10),
-	})
-	pipe.ZRemRangeByRank(ctx, allVideosKey, 0, -10001)
+	pipe.ZAdd(ctx, allVideosKey, timelineEntry(videoID, ts))
+	pipe.ZRemRangeByRank(ctx, allVideosKey, 0, -discoverLimit-1)
 	_, err := pipe.Exec(ctx)
 	return NoteRedisError(err)
 }
@@ -144,13 +152,12 @@ func PushFeedHotBatch(ctx context.Context, followerIDs []uint, videoID uint, ts 
 	if len(followerIDs) == 0 {
 		return nil
 	}
+	entry := timelineEntry(videoID, ts)
 	pipe := database.RDB.Pipeline()
 	for _, uid := range followerIDs {
 		key := feedHotKey(uid)
-		pipe.ZAdd(ctx, key, redis.Z{
-			Score: float64(ts), Member: strconv.FormatUint(uint64(videoID), 10),
-		})
-		pipe.ZRemRangeByRank(ctx, key, 0, -201) // 每个用户只留最新 200 条
+		pipe.ZAdd(ctx, key, entry)
+		pipe.ZRemRangeByRank(ctx, key, 0, -feedHotLimit-1)
 	}
 	_, err := pipe.Exec(ctx)
 	return NoteRedisError(err)
@@ -164,13 +171,14 @@ func BackfillFeedHot(ctx context.Context, uid uint, items []TimelineItem) error 
 	if len(items) == 0 {
 		return nil
 	}
-	pipe := database.RDB.TxPipeline()
+	key := feedHotKey(uid)
+	entries := make([]redis.Z, 0, len(items))
 	for _, it := range items {
-		pipe.ZAdd(ctx, feedHotKey(uid), redis.Z{
-			Score: float64(it.Ts), Member: strconv.FormatUint(uint64(it.VideoID), 10),
-		})
+		entries = append(entries, timelineEntry(it.VideoID, it.Ts))
 	}
-	pipe.ZRemRangeByRank(ctx, feedHotKey(uid), 0, -201)
+	pipe := database.RDB.TxPipeline()
+	pipe.ZAdd(ctx, key, entries...)
+	pipe.ZRemRangeByRank(ctx, key, 0, -feedHotLimit-1)
 	_, err := pipe.Exec(ctx)
 	return NoteRedisError(err)
 }
