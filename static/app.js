@@ -6,7 +6,7 @@ let token = localStorage.getItem(TOKEN_KEY) || '';
 let currentUser = JSON.parse(localStorage.getItem(USER_KEY) || 'null');
 let feedCursor = 0;   // 关注流游标（兼容旧引用）
 // B站式关注流状态：内存保留列表 + 双锚（顶部锚拉新 / 底部锚翻旧）
-let feedCache = { items: [], topTs: 0, cursor: '', ended: false };
+let feedCache = { items: [], topCursor: '', cursor: '', ended: false };
 let discoverCursor = ''; // 发现页游标（空串=从头）
 let discoverEnded = false; // 发现页是否到底（无限流停止条件）
 
@@ -287,25 +287,52 @@ function renderFeed(main) {
   }
 }
 
-// 拉新：刷新时只拿比顶部锚（topTs）更新的，插到列表头部（增量插顶，B站式）
+// 拉新按旧到新分批处理，成功处理一批后才推进顶部锚。
 async function refreshFeed() {
   const list = $('feed-list');
   if (!list || list.dataset.refreshing) return;
   list.dataset.refreshing = '1';
   try {
-    if (feedCache.topTs <= 0) { delete list.dataset.refreshing; return; }
-    const data = await api('/feed?since=' + feedCache.topTs);
-    const fresh = data.list.filter(v => !feedCache.items.some(x => x.id === v.id));
-    if (fresh.length > 0) {
-      feedCache.items = fresh.concat(feedCache.items);   // 插到内存列表头部
-      list.insertAdjacentHTML('afterbegin', fresh.map(v => cardHTML(v)).join(''));
-      initFollowStates();
-      feedCache.topTs = Date.parse(fresh[0].created_at); // 更新顶部锚（毫秒，与后端 created_ts 同基准）
-      const h = $('feed-hint'); if (h) h.textContent = '拉到 ' + fresh.length + ' 条新视频 ↑';
-      setTimeout(() => { const h2 = $('feed-hint'); if (h2) h2.textContent = ''; }, 2500);
+    if (!feedCache.topCursor) {
+      feedCache.ended = false;
+      list.innerHTML = '';
+      await loadFeed();
+      return;
     }
-  } catch (e) { /* 拉新失败不打断浏览 */ }
+    const since = feedCache.topCursor;
+    let cursor = '';
+    let count = 0;
+    // 每次最多读取 20 页，防止长时间占用页面；下次刷新从已处理位置继续。
+    for (let i = 0; i < 20; i++) {
+      const q = new URLSearchParams({ since, limit: '50' });
+      if (cursor) q.set('cursor', cursor);
+      const data = await api('/feed?' + q.toString());
+      if (data.list.length === 0 && data.next_cursor) throw new Error('拉新分页结果无效');
+      const known = new Set(feedCache.items.map(v => v.id));
+      const fresh = data.list.filter(v => !known.has(v.id));
+      if (fresh.length > 0) {
+        feedCache.items = fresh.concat(feedCache.items);
+        if ($('feed-list') === list) {
+          list.insertAdjacentHTML('afterbegin', fresh.map(v => cardHTML(v)).join(''));
+          initFollowStates();
+        }
+        count += fresh.length;
+      }
+      if (data.list.length > 0) {
+        const newest = data.list[0];
+        feedCache.topCursor = newest.created_ts + ':' + newest.id;
+      }
+      if (!data.next_cursor) { cursor = ''; break; }
+      if (data.next_cursor === cursor) throw new Error('拉新分页游标未前进');
+      cursor = data.next_cursor;
+    }
+    const h = $('feed-hint');
+    if (h) h.textContent = cursor ? '已拉取 ' + count + ' 条，请再次刷新继续' : '拉到 ' + count + ' 条新视频 ↑';
+  } catch (e) {
+    const h = $('feed-hint'); if (h) h.textContent = '拉新失败，请重试：' + e.message;
+  } finally {
   delete list.dataset.refreshing;
+  }
 }
 
 // 翻旧：带底部锚（cursor）加载更老的，追加到列表尾部
@@ -320,6 +347,8 @@ async function loadFeed() {
     const data = await api('/feed' + q);
     if (feedCache.items.length === 0 && data.list.length === 0) {
       list.innerHTML = '<div class="empty"><div class="big">👣</div>你还没有关注任何人<br><span style="font-size:12px;">去"发现"页关注几个作者，这里就会出现他们的视频</span></div>';
+      feedCache.ended = !data.next_cursor;
+      feedCache.cursor = data.next_cursor || '';
       if (status) status.style.display = 'none';
       delete list.dataset.loading; return;
     }
@@ -329,11 +358,11 @@ async function loadFeed() {
       list.insertAdjacentHTML('beforeend', fresh.map(v => cardHTML(v)).join(''));
       initFollowStates();
     }
-    if (feedCache.topTs === 0 && fresh.length > 0) {
-      feedCache.topTs = Date.parse(fresh[0].created_at); // 首次：设顶部锚（毫秒）
+    if (!feedCache.topCursor && fresh.length > 0) {
+      feedCache.topCursor = fresh[0].created_ts + ':' + fresh[0].id;
     }
     feedCache.cursor = data.next_cursor || '';            // 更新底部锚
-    if (data.list.length < 10) {
+    if (!feedCache.cursor) {
       feedCache.ended = true;                            // 到底：无限流停止
       if (status) status.innerHTML = '<span class="more-end">— 没有更多了 —</span>';
     } else if (status) {

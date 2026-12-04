@@ -11,7 +11,7 @@ func GetFeed(c *gin.Context) {
 	page, err := service.Feeds.Get(
 		c.Request.Context(),
 		c.GetUint("user_id"),
-		queryInt64(c, "since"),
+		c.Query("since"),
 		c.Query("cursor"),
 		queryLimit(c, 10, 50),
 	)

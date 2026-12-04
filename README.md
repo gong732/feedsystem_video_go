@@ -79,8 +79,8 @@ JWT (HS256 + TokenVersion)  ·  bcrypt  ·  singleflight (golang.org/x/sync)
 **冷热分离**：发布时 fanout 写入关注者热区（ZSet，`ZRemRangeByRank` 只留 200 条）；读关注流先走热区，不足 20 条再查 MySQL 冷区（`created_ts < 热区最老` 二分回填）。
 
 **双锚增量（B 站式拉新翻旧）**：
-- `since`：刷新时拿"当前列表最新一条的 created_ts"，`created_ts > since` 拉到新视频，插到顶部；
-- `cursor`：向下滚动时拿"当前列表最老一条的 created_ts"，`created_ts < cursor` 翻旧；
+- `since`：刷新时传当前列表最新视频的 `created_ts:id`，按时间戳和 ID 拉取更新的视频；旧版纯时间戳仍按严格大于时间戳查询；
+- `cursor`：翻旧时传列表最老视频的 `created_ts:id`；拉新超过一页时保留原 `since`，并传上次返回的 `next_cursor` 继续向新方向读取；
 - 两个锚点互不干扰：刷新不会吞掉还没看的旧内容，翻旧不会重复已看的新内容。
 - 关键取舍：用**时间戳绝对坐标**而非页码相对坐标——新增内容不会让页码偏移导致重复/丢失。
 

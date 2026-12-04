@@ -57,15 +57,19 @@ func ListDiscoverDB(ctx context.Context, cursorTs int64, cursorID uint, limit in
 	return videos, err
 }
 
-// ListNewDB 关注流"拉新"冷区：比 since 更新的视频。
-func ListNewDB(ctx context.Context, followIDs []uint, since int64, limit int) ([]models.Video, error) {
+// ListNewDB 按时间和 ID 正序读取锚点之后的新视频。
+func ListNewDB(ctx context.Context, followIDs []uint, sinceTs int64, sinceID uint, limit int) ([]models.Video, error) {
 	if len(followIDs) == 0 {
 		return []models.Video{}, nil
 	}
 	var videos []models.Video
-	err := database.DB.WithContext(ctx).
-		Where("user_id IN ? AND status = ? AND created_ts > ?", followIDs, 1, since).
-		Order("created_ts DESC, id DESC").Limit(limit).Find(&videos).Error
+	q := database.DB.WithContext(ctx).Where("user_id IN ? AND status = ?", followIDs, 1)
+	if sinceID == ^uint(0) {
+		q = q.Where("created_ts > ?", sinceTs)
+	} else {
+		q = q.Where("(created_ts > ?) OR (created_ts = ? AND id > ?)", sinceTs, sinceTs, sinceID)
+	}
+	err := q.Order("created_ts ASC, id ASC").Limit(limit).Find(&videos).Error
 	return videos, err
 }
 

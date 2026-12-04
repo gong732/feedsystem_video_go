@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -76,5 +77,56 @@ func TestListDiscoverDBSameMsNoSkip(t *testing.T) {
 			t.Fatalf("测试视频 id=%d 重复出现", id)
 		}
 		seen[id] = true
+	}
+}
+
+func TestListNewDBCompositeAnchor(t *testing.T) {
+	cfg := config.Load()
+	if err := database.InitMySQL(&cfg.MySQL); err != nil {
+		t.Skipf("需要本地 MySQL: %v", err)
+	}
+	defer database.CloseMySQL()
+
+	original := database.DB
+	tx := original.Begin()
+	if tx.Error != nil {
+		t.Fatal(tx.Error)
+	}
+	database.DB = tx
+	defer func() {
+		tx.Rollback()
+		database.DB = original
+	}()
+
+	ctx := context.Background()
+	ts := time.Now().Add(48 * time.Hour).UnixMilli()
+	var ids []uint
+	for i := 0; i < 5; i++ {
+		v := models.Video{UserID: 1, Title: "拉新测试", VideoURL: "http://example.com/video.mp4", Status: 1, CreatedTs: ts}
+		if err := CreateVideo(ctx, &v); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, v.ID)
+	}
+	anchor := ids[0]
+	var got []uint
+	for {
+		page, err := ListNewDB(ctx, []uint{1}, ts, anchor, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page) == 0 {
+			break
+		}
+		for _, v := range page {
+			if v.CreatedTs != ts {
+				t.Fatalf("unexpected timestamp %d", v.CreatedTs)
+			}
+			got = append(got, v.ID)
+		}
+		anchor = page[len(page)-1].ID
+	}
+	if !slices.Equal(got, ids[1:]) {
+		t.Fatalf("got %v, want %v", got, ids[1:])
 	}
 }
