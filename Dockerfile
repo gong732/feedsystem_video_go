@@ -5,12 +5,14 @@ WORKDIR /app
 
 # 先拷依赖清单，利用 Docker 层缓存：依赖没变就不会重新下载
 COPY go.mod go.sum ./
+ARG GOPROXY=https://proxy.golang.org,direct
 RUN go mod download
 
 # 拷源码并编译
 # CGO_ENABLED=0：纯静态编译，不依赖 glibc，运行镜像可以更小
 COPY . .
 RUN CGO_ENABLED=0 go build -o video-feed .
+RUN CGO_ENABLED=0 go build -o feed-worker ./cmd/feed-worker
 
 # ---- 阶段2：运行（runtime）----
 # alpine 只有几十 MB，只装运行需要的东西（时区数据）
@@ -23,6 +25,7 @@ ENV TZ=Asia/Shanghai
 
 # 只拷编译产物 + 前端静态资源，源码和工具链都不进运行镜像
 COPY --from=builder /app/video-feed .
+COPY --from=builder /app/feed-worker .
 COPY static ./static
 
 EXPOSE 8081

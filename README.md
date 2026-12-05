@@ -1,6 +1,6 @@
 # VideoFeed · Go 视频 Feed 流系统
 
-基于 Go 从零实现的短视频 Feed 流后端，覆盖 **发布 → 关注流 → 发现页 → 详情 → 热榜** 完整业务闭环。针对 Feed 流三大核心难题（时间线、缓存治理、增量同步）做了实战级设计，以 Docker Compose 三件套容器化交付，一条命令拉起。
+基于 Go 的短视频 Feed 流后端，覆盖视频发布、关注流、发现页、详情和热榜。使用 MySQL 保存业务数据，Redis 提供时间线和缓存，Outbox 与 Kafka 负责可靠地分发视频发布事件。
 
 ---
 
@@ -12,13 +12,14 @@
 | 2 | **双锚增量**：`since` 拉新 + `cursor` 翻旧 | 刷新不重复、翻页不丢不重（B 站式） |
 | 3 | **缓存三件套**：空值缓存 / singleflight / TTL 抖动 | 缓存穿透、击穿、雪崩 |
 | 4 | **分级限流**：Redis 固定窗口计数 + 进程内令牌桶降级 | 防脚本刷接口，Redis 故障不连带服务 |
-| 5 | **容器化**：Dockerfile 多阶段 + Compose 三服务 | 一条命令拉起 MySQL+Redis+应用 |
+| 5 | **可靠分发**：MySQL Outbox + Kafka + Redis Worker | 发布后分发失败可以重试 |
+| 6 | **容器化**：Dockerfile 多阶段 + Compose | 一条命令启动 API、Worker 和依赖 |
 
 ## 技术栈
 
 ```
 Go 1.26  ·  Gin v1.12  ·  GORM v1.31 + MySQL 8.0  ·  go-redis v9 + Redis 7
-JWT (HS256 + TokenVersion)  ·  bcrypt  ·  singleflight (golang.org/x/sync)
+Kafka  ·  JWT (HS256 + TokenVersion)  ·  bcrypt  ·  singleflight (golang.org/x/sync)
 令牌桶 (golang.org/x/time/rate)  ·  Docker + Docker Compose  ·  GitHub Actions CI
 ```
 
@@ -76,7 +77,7 @@ JWT (HS256 + TokenVersion)  ·  bcrypt  ·  singleflight (golang.org/x/sync)
 2. **List 不幂等**：重复插入会重复，ZSet 按成员去重；
 3. **ZSet score 可加权**：未来做"加权推荐流"（点赞/完播加权）不用换结构。
 
-**冷热分离**：发布时 fanout 写入关注者热区（ZSet，`ZRemRangeByRank` 只留 200 条）；读关注流先走热区，不足 20 条再查 MySQL 冷区（`created_ts < 热区最老` 二分回填）。
+**冷热分离**：Worker 根据消费时查询到的关注关系写入粉丝热区（每人保留 200 条）。首页先查热区，不足时查 MySQL；拉新和向下翻页直接查 MySQL。
 
 **双锚增量（B 站式拉新翻旧）**：
 - `since`：刷新时传当前列表最新视频的 `created_ts:id`，按时间戳和 ID 拉取更新的视频；旧版纯时间戳仍按严格大于时间戳查询；
@@ -87,6 +88,20 @@ JWT (HS256 + TokenVersion)  ·  bcrypt  ·  singleflight (golang.org/x/sync)
 ### 发现页：全站一条时间线
 
 全站一个 ZSet，`ZRevRangeWithScores`（cursor=0）或 `ZRevRangeByScore` 开区间（`Max="(cursor"`）取下一页 → 回表 MySQL `WHERE id IN (?)` → 按 score 重排（MySQL IN 不保证顺序）→ 返回 `next_cursor`。无页码、无重复。
+
+### 视频发布：Outbox + Kafka
+
+```text
+POST /api/videos → MySQL 事务保存 videos 和 outbox_events
+                             ↓
+                Worker 领取事件，确认 Kafka 收到后标记已投递
+                             ↓
+                Worker 消费事件，更新发现页和粉丝热区后提交位点
+```
+
+Kafka 失败时，Outbox 保留事件并退避重试。Redis 失败时，Worker 重试当前消息。Kafka 确认后、更新 Outbox 前发生崩溃，或 Redis 写入后、提交位点前发生崩溃，都可能让事件重跑。Redis 时间线按固定宽度的视频 ID 写入 ZSet，多次写入仍保留一个成员。格式无效的消息保存到 `video-published.dlq` 后再提交位点。
+
+第一版实现视频发布的最终一致性。发布成功与 Redis 可见之间可能有延迟。已消费数据被 Redis 淘汰或清空后的关注流重建，以及点赞评论引发的详情缓存失效，属于其他恢复路径。开发环境采用单分区、单副本，Kafka Topic 和已投递的 Outbox 记录默认保留，长期运行需另设归档与清理策略。
 
 ### 详情接口：缓存三件套
 
@@ -122,7 +137,7 @@ JWT (HS256 + TokenVersion)  ·  bcrypt  ·  singleflight (golang.org/x/sync)
 前置：Docker Desktop。
 
 ```bash
-# 一键启动三件套（自动构建镜像）
+# 启动 API、Worker、MySQL、Redis 和 Kafka
 docker compose up -d --build
 
 # 打开前端
@@ -134,17 +149,18 @@ open http://localhost:8081
 | `docker compose up -d --build` | 启动/重建（改代码后用它） |
 | `docker compose down` | 停止（数据保留） |
 | `docker compose down -v` | 停止并清数据（危险） |
-| `docker compose logs -f app` | 应用日志 |
+| `docker compose logs -f app worker` | 发布和异步分发日志 |
 | `docker exec -it video-mysql mysql -uroot -p123456` | 进 MySQL |
 | `docker exec -it video-redis redis-cli` | 进 Redis |
 
-容器架构：`video-feed-app`(8081) 通过 compose 内部 DNS 以服务名 `mysql`/`redis` 连接数据库；MySQL 挂外部命名卷 `blog_mysql_data`（数据持久化，容器销毁不丢）。
+MySQL 沿用外部命名卷 `blog_mysql_data`。Kafka 使用独立数据卷，`kafka-init` 会创建发布和死信 Topic。API 可以在 Worker 或 Kafka 暂不可用时继续接收发布请求，事件保存在 MySQL。
 
 ## 本地开发模式
 
 ```bash
-docker compose up -d mysql redis   # 只起数据库
-go run .                            # 本机编译，连 127.0.0.1:3306/6379
+docker compose up -d mysql redis kafka-init
+go run .                    # 先启动 API，等待自动迁移完成
+go run ./cmd/feed-worker    # 另开终端，启动投递和消费循环
 ```
 
 ## 配置（环境变量，均有默认值）
@@ -156,6 +172,8 @@ go run .                            # 本机编译，连 127.0.0.1:3306/6379
 | `VIDEO_DB_HOST` / `VIDEO_DB_PORT` | `127.0.0.1` / `3306` | 容器内填 `mysql` |
 | `VIDEO_DB_NAME` | `video_feed` | 库名 |
 | `VIDEO_REDIS_HOST` / `VIDEO_REDIS_PORT` | `127.0.0.1` / `6379` | 容器内填 `redis` |
+| `VIDEO_KAFKA_BROKERS` | `127.0.0.1:9092` | Worker 的 Broker 地址，多个地址逗号分隔 |
+| `VIDEO_KAFKA_TOPIC` / `VIDEO_KAFKA_GROUP` | `video-published` / `video-feed-timeline` | 发布 Topic 和消费者组，死信 Topic 为发布 Topic 加 `.dlq` |
 | `VIDEO_JWT_SECRET` | `video-feed-secret` | JWT 签名密钥（生产须改） |
 | `VIDEO_JWT_EXPIRE_HOURS` | `24` | JWT 过期小时数 |
 | `VIDEO_UPLOAD_DAILY_MB` | `2048` | 每用户每天上传总量（MB） |
@@ -243,7 +261,9 @@ go run .                            # 本机编译，连 127.0.0.1:3306/6379
 video-feed/
 ├── main.go              # 入口：配置加载、连库、AutoMigrate、Redis 初始化、路由、优雅关闭
 ├── config/              # 环境变量加载（VIDEO_ 前缀）
-├── database/            # MySQL/Redis 连接 + Redis 业务封装（热榜/时间线/缓存/回填）
+├── cmd/feed-worker/     # Worker 入口：启动 Outbox 投递和 Kafka 消费
+├── worker/              # 异步投递与视频分发
+├── database/            # MySQL/Redis 连接与表迁移
 ├── models/              # GORM 模型（User/Video/Like/Follow，created_ts 毫秒时间戳）
 ├── handlers/            # HTTP 处理（users/videos/feed/follow/like/comment/upload）
 ├── service/             # 业务逻辑（关注流/发现页/详情缓存/点赞评论计数一致性）
@@ -254,13 +274,22 @@ video-feed/
 ├── apierror/            # 统一错误封装（{code, msg, data}）
 ├── static/              # 前端单页 + 本地素材（进镜像）
 ├── Dockerfile           # 多阶段构建（builder 编译 → alpine 运行）
-├── docker-compose.yml   # MySQL + Redis + App 三服务编排
+├── docker-compose.yml   # 本地依赖、API 和 Worker 编排
 └── .github/workflows/   # CI：gofmt / go vet / go test -race / go build
 ```
 
+### 源码阅读顺序
+
+- 发布与异步分发：`handlers/video.go` → `service/video.go` → `repository/outbox.go` → `worker/outbox.go` → `worker/feed.go` → `repository/timeline.go`。
+- 时间线读取：发现页看 `service/discover.go`，关注流看 `service/feed.go`，MySQL 分页查询在 `repository/video.go`。
+- 详情与热榜：`service/video_detail.go` → `service/hot.go` → `repository/video_stats.go`。
+
+发布链路的故障恢复测试在 `worker/pipeline_integration_test.go`。连接一次性 MySQL（库名 `video_feed_outbox_test`）、空 Redis 和 Kafka 后，设置 `VIDEO_TEST_OUTBOX=1` 并执行 `go test -count=1 -v ./worker`。测试会注入投递和 Redis 写入失败，并验证重复投递、位点提交和死信。请为每次测试使用全新的 MySQL 和 Redis 数据。
+
 ## Roadmap
 
-- [ ] 消息队列异步 fanout（大 V 发布不阻塞）
+- [x] 视频发布 Outbox + Kafka 异步分发
+- [ ] Redis 热区对账与重建
 - [ ] 对象存储文件上传（OSS/S3 + CDN）
 - [ ] K8s 部署（StatefulSet + ConfigMap）
 - [ ] 可观测性（Prometheus + Grafana + 结构化日志）

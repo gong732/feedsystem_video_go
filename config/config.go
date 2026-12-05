@@ -4,6 +4,7 @@ import (
 	"log"
 	"os"
 	"strconv"
+	"strings"
 )
 
 // Config 全局配置，从环境变量加载，未设置时使用本地开发默认值
@@ -11,6 +12,7 @@ type Config struct {
 	Server ServerConfig
 	MySQL  MySQLConfig
 	Redis  RedisConfig
+	Kafka  KafkaConfig
 	JWT    JWTConfig
 	Upload UploadConfig
 	LLM    LLMConfig // 第二阶段接入大模型时用，先占位
@@ -32,6 +34,12 @@ type MySQLConfig struct {
 type RedisConfig struct {
 	Host string
 	Port string
+}
+
+type KafkaConfig struct {
+	Brokers []string
+	Topic   string
+	Group   string
 }
 
 type JWTConfig struct {
@@ -67,6 +75,13 @@ func Load() *Config {
 		Redis: RedisConfig{
 			Host: getEnv("VIDEO_REDIS_HOST", "127.0.0.1"),
 			Port: getEnv("VIDEO_REDIS_PORT", "6379"),
+		},
+		Kafka: KafkaConfig{
+			Brokers: strings.FieldsFunc(getEnv("VIDEO_KAFKA_BROKERS", "127.0.0.1:9092"), func(r rune) bool {
+				return r == ',' || r == ' '
+			}),
+			Topic: getEnv("VIDEO_KAFKA_TOPIC", "video-published"),
+			Group: getEnv("VIDEO_KAFKA_GROUP", "video-feed-timeline"),
 		},
 		JWT: JWTConfig{
 			Secret: getEnv("VIDEO_JWT_SECRET", "video-feed-secret"),

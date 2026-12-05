@@ -11,7 +11,11 @@ import (
 
 // CreateVideo 插入视频行。CreatedTs 由 GORM 的 autoCreateTime:milli 自动写入。
 func CreateVideo(ctx context.Context, v *models.Video) error {
-	return database.DB.WithContext(ctx).Create(v).Error
+	return CreateVideoTx(database.DB.WithContext(ctx), v)
+}
+
+func CreateVideoTx(tx *gorm.DB, v *models.Video) error {
+	return tx.Create(v).Error
 }
 
 // GetVideo 取在架视频；不存在返回 gorm.ErrRecordNotFound。

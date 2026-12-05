@@ -36,21 +36,6 @@ func FollowIDs(ctx context.Context, uid uint) ([]uint, error) {
 	return ids, nil
 }
 
-// FollowerIDs 我的粉丝（发布 fanout 用）。
-func FollowerIDs(ctx context.Context, uid uint) ([]uint, error) {
-	var follows []models.Follow
-	err := database.DB.WithContext(ctx).Select("user_id").
-		Where("follow_user_id = ?", uid).Find(&follows).Error
-	if err != nil {
-		return nil, err
-	}
-	ids := make([]uint, 0, len(follows))
-	for _, f := range follows {
-		ids = append(ids, f.UserID)
-	}
-	return ids, nil
-}
-
 // ListFollowingPage 我关注的人，按 follow 行 id 倒序分页。
 func ListFollowingPage(ctx context.Context, uid, cursor uint, limit int) ([]models.Follow, error) {
 	q := database.DB.WithContext(ctx).Where("user_id = ?", uid)

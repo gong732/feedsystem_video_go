@@ -1,7 +1,17 @@
-# Video Feed 三件套：一条命令拉起 MySQL + Redis + 应用
+# Video Feed 本地开发：MySQL、Redis、Kafka、API 和 Worker
 # 使用: docker compose up -d --build
 # 停止: docker compose down        （保留数据卷）
 # 停止并清数据: docker compose down -v （危险，删卷）
+
+x-backend-env: &backend-env
+  VIDEO_DB_HOST: mysql
+  VIDEO_DB_PORT: "3306"
+  VIDEO_DB_NAME: video_feed
+  VIDEO_DB_USER: root
+  VIDEO_DB_PASSWORD: "123456"
+  VIDEO_REDIS_HOST: redis
+  VIDEO_REDIS_PORT: "6379"
+  TZ: Asia/Shanghai
 
 services:
   mysql:
@@ -28,24 +38,55 @@ services:
     ports:
       - "6379:6379"
 
+  kafka:
+    image: apache/kafka:4.0.0
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: INTERNAL://:29092,HOST://:9092,CONTROLLER://:29093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,HOST://127.0.0.1:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,HOST:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    ports:
+      - "127.0.0.1:9092:9092"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "kafka:29092", "--list"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  kafka-init:
+    image: apache/kafka:4.0.0
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        for topic in video-published video-published.dlq; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists \
+            --topic "$$topic" --partitions 1 --replication-factor 1 \
+            --config retention.ms=-1
+        done
+
   app:
     build: .                       # 用项目根目录的 Dockerfile 构建
     container_name: video-feed-app
     environment:
-      # 容器内连数据库用"服务名"当主机名（compose 内部 DNS 解析），不再走 127.0.0.1
-      VIDEO_DB_HOST: mysql
-      VIDEO_DB_PORT: "3306"
-      VIDEO_DB_NAME: video_feed
-      VIDEO_DB_USER: root
-      VIDEO_DB_PASSWORD: "123456"
-      VIDEO_REDIS_HOST: redis
-      VIDEO_REDIS_PORT: "6379"
+      <<: *backend-env
       VIDEO_SERVER_PORT: "8081"
       # JWT 过期小时数：默认 24，可在宿主机 .env 里覆盖（如 VIDEO_JWT_EXPIRE_HOURS=72）
       VIDEO_JWT_EXPIRE_HOURS: "${VIDEO_JWT_EXPIRE_HOURS:-24}"
       # 每个用户每天允许上传的总量（MB）
       VIDEO_UPLOAD_DAILY_MB: "${VIDEO_UPLOAD_DAILY_MB:-2048}"
-      TZ: Asia/Shanghai
     ports:
       - "8081:8081"                # 前端入口
     volumes:
@@ -58,8 +99,24 @@ services:
       redis:
         condition: service_started
 
+  worker:
+    build: .
+    command: ["./feed-worker"]
+    restart: on-failure
+    environment:
+      <<: *backend-env
+      VIDEO_KAFKA_BROKERS: kafka:29092
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      kafka-init:
+        condition: service_completed_successfully
+
 volumes:
   mysql_data:
     external: true                 # 复用现有卷 blog_mysql_data，数据零丢失
     name: blog_mysql_data
   redis_data:                      # 新卷：Redis 缓存数据可由应用启动时重建
+  kafka_data:
